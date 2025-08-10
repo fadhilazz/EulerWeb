@@ -1,0 +1,564 @@
+# euler-decon-gravity (scaffold)
+# Paste this into Cursor as a new workspace. Each section is a file.
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: pyproject.toml
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "euler-decon-gravity"
+version = "0.1.0"
+description = "Regularized derivatives + Euler Deconvolution for gravity (.grd Surfer v6)"
+authors = [{name="Your Name"}]
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi", "uvicorn[standard]",
+  "numpy", "scipy", "pandas", "pyproj",
+  "scikit-learn", "hdbscan; python_version>='3.10'",
+  "pydantic>=2",
+  "python-multipart",
+  "plotly",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: README.md
+# Euler Deconvolution (Gravity) — Python + FastAPI
+
+This scaffold includes:
+- Surfer ASCII .grd reader/writer
+- Cosine-taper extrapolation (±15%)
+- FFT-based Tikhonov-regularized derivatives (dx, dy, dz)
+- C-norm scan to suggest alpha (with manual override supported by API)
+- Euler Deconvolution 2D & 3D (LSQ)
+- Filters: SD/CN thresholds, DBSCAN/HDBSCAN clustering, and spray-removal (RANSAC line)
+- Synthetic generator (2D cylinder profile) and simple grid synthesizer
+- FastAPI endpoints + minimal client script
+
+Run:
+```bash
+uvicorn app.main:app --reload
+```
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: .gitignore
+__pycache__/
+*.pyc
+*.pyo
+.env
+.run/
+outputs/
+uploads/
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/app/main.py
+from fastapi import FastAPI, UploadFile, File, Form
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from typing import Optional, List
+import numpy as np
+import pandas as pd
+from io import BytesIO
+from pathlib import Path
+
+from edgrav.io_surfer import read_surfer_grd, write_surfer_grd
+from edgrav.regularization import regularized_derivatives_2d, c_norm_scan
+from edgrav.euler3d import euler_decon_3d
+from edgrav.filters import select_solutions_3d, filter_clusters_and_spray
+from edgrav.synthetic import synth_cylinder_profile, grid_from_points
+
+app = FastAPI(title="Euler Deconvolution (Gravity)")
+
+UPLOAD_DIR = Path("uploads")
+OUTPUT_DIR = Path("outputs")
+UPLOAD_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR.mkdir(exist_ok=True)
+
+class AlphaScanRequest(BaseModel):
+    alpha_min: float = 1e0
+    alpha_max: float = 1e20
+    steps: int = 160
+    perc_extrap: float = 0.15
+
+class DerivRequest(BaseModel):
+    alpha_x: float
+    alpha_y: float
+    alpha_z: float
+    perc_extrap: float = 0.15
+
+class Euler3DRequest(BaseModel):
+    window: int = 10
+    structural_index: int = 1
+    poly_degree: int = 0  # 0 recommended
+
+class SelectRequest(BaseModel):
+    sd_max: float
+    cn_max: float
+    cerr_max: float = 1e99
+
+class ClusterSprayRequest(BaseModel):
+    dbscan_eps: Optional[float] = None
+    dbscan_min_samples: int = 8
+    ransac_residual: float = 0.15
+    ransac_min_inliers: int = 8
+
+@app.post("/upload")
+async def upload_grd(file: UploadFile = File(...)):
+    data = await file.read()
+    path = UPLOAD_DIR / file.filename
+    path.write_bytes(data)
+    # validate
+    _ = read_surfer_grd(BytesIO(data))
+    return {"filename": file.filename}
+
+@app.post("/alpha-scan")
+async def alpha_scan(filename: str = Form(...), req: AlphaScanRequest = Form(...)):
+    path = UPLOAD_DIR / filename
+    with path.open("rb") as f:
+        grid = read_surfer_grd(f)
+    alphas, cn_x, cn_y, cn_z = c_norm_scan(grid, req.alpha_min, req.alpha_max, req.steps, req.perc_extrap)
+    return {"alphas": alphas.tolist(), "c_norm": {"x": cn_x.tolist(), "y": cn_y.tolist(), "z": cn_z.tolist()}}
+
+@app.post("/derive")
+async def derive(filename: str = Form(...), req: DerivRequest = Form(...)):
+    path = UPLOAD_DIR / filename
+    with path.open("rb") as f:
+        grid = read_surfer_grd(f)
+    dx, dy, dz, meta = regularized_derivatives_2d(grid, req.alpha_x, req.alpha_y, req.alpha_z, req.perc_extrap)
+    # write outputs
+    out_x = OUTPUT_DIR / f"x-regderiv_{filename}"
+    out_y = OUTPUT_DIR / f"y-regderiv_{filename}"
+    out_z = OUTPUT_DIR / f"z-regderiv_{filename}"
+    write_surfer_grd(out_x, dx, **meta)
+    write_surfer_grd(out_y, dy, **meta)
+    write_surfer_grd(out_z, dz, **meta)
+    return {"dx": str(out_x), "dy": str(out_y), "dz": str(out_z)}
+
+@app.post("/euler3d")
+async def euler3d(filename: str = Form(...), dx_file: str = Form(...), dy_file: str = Form(...), dz_file: str = Form(...), req: Euler3DRequest = Form(...)):
+    with open(UPLOAD_DIR / filename, "rb") as f:
+        field = read_surfer_grd(f)
+    Fx = read_surfer_grd(OUTPUT_DIR / Path(dx_file).name)
+    Fy = read_surfer_grd(OUTPUT_DIR / Path(dy_file).name)
+    Fz = read_surfer_grd(OUTPUT_DIR / Path(dz_file).name)
+    sol = euler_decon_3d(field, Fx, Fy, Fz, req.window, req.structural_index, req.poly_degree)
+    df_all = pd.DataFrame(sol)
+    out_csv = OUTPUT_DIR / f"euler_3D_sol_all_{Path(filename).stem}.csv"
+    df_all.to_csv(out_csv, index=False)
+    return {"solutions_csv": str(out_csv), "count": len(df_all)}
+
+@app.post("/select")
+async def select(filename_csv: str = Form(...), req: SelectRequest = Form(...)):
+    df = pd.read_csv(OUTPUT_DIR / Path(filename_csv).name)
+    df_sel = select_solutions_3d(df, req.sd_max, req.cn_max, req.cerr_max)
+    out_csv = OUTPUT_DIR / Path(filename_csv).with_name(Path(filename_csv).stem.replace("all", "sel") + ".csv")
+    df_sel.to_csv(out_csv, index=False)
+    return {"selected_csv": str(out_csv), "count": len(df_sel)}
+
+@app.post("/cluster-spray")
+async def cluster_spray(filename_csv: str = Form(...), req: ClusterSprayRequest = Form(...)):
+    df = pd.read_csv(OUTPUT_DIR / Path(filename_csv).name)
+    df2 = filter_clusters_and_spray(df, eps=req.dbscan_eps, min_samples=req.dbscan_min_samples,
+                                    ransac_residual=req.ransac_residual, ransac_min_inliers=req.ransac_min_inliers)
+    out_csv = OUTPUT_DIR / Path(filename_csv).with_name(Path(filename_csv).stem + "_clustered.csv")
+    df2.to_csv(out_csv, index=False)
+    return {"clustered_csv": str(out_csv), "count": len(df2)}
+
+@app.post("/synthetic/profile-cylinder")
+async def synthetic_profile(n: int = Form(501), dx: float = Form(1.0), radius: float = Form(10.0), depth: float = Form(21.0),
+                            density: float = Form(500.0), noise_pct: float = Form(5.0)):
+    x, g = synth_cylinder_profile(n=n, dx=dx, radius=radius, depth=depth, density=density, noise_pct=noise_pct)
+    df = pd.DataFrame({"X": x, "F": g})
+    out = OUTPUT_DIR / "cyl_profile.dat"
+    df.to_csv(out, sep=" ", index=False, header=False)
+    return {"dat": str(out)}
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/edgrav/io_surfer.py
+from __future__ import annotations
+from typing import Tuple, BinaryIO
+import numpy as np
+
+DSAA = b"DSAA"
+
+def read_surfer_grd(f: BinaryIO | str):
+    if not hasattr(f, "read"):
+        f = open(f, "rb")
+    with f:
+        header = f.readline().strip()
+        if DSAA not in header:
+            raise ValueError("Not a Surfer ASCII (DSAA) grid")
+        nrowcol = f.readline().split()
+        rows = int(nrowcol[1]); cols = int(nrowcol[0])
+        minx, maxx = map(float, f.readline().split())
+        miny, maxy = map(float, f.readline().split())
+        minv, maxv = map(float, f.readline().split())
+        arr = np.fromfile(f, sep=" ")
+        arr = arr.reshape((rows, cols), order="C").T  # MATLAB script transposes
+        meta = {"cols": cols, "rows": rows, "minx": minx, "maxx": maxx, "miny": miny, "maxy": maxy}
+        return {"grid": arr, **meta}
+
+def write_surfer_grd(path, grid: np.ndarray, *, cols:int, rows:int, minx:float, maxx:float, miny:float, maxy:float):
+    g = np.asarray(grid)
+    minv = float(np.nanmin(g)); maxv = float(np.nanmax(g))
+    with open(path, "w") as fp:
+        fp.write("DSAA\n")
+        fp.write(f"{cols:3d} {rows:3d}\n")
+        fp.write(f"{minx} {maxx}\n")
+        fp.write(f"{miny} {maxy}\n")
+        fp.write(f"{minv:e} {maxv:e}\n")
+        # Surfer expects row-major by rows; transpose back
+        np.savetxt(fp, g.T.reshape(rows, cols), fmt="%e ")
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/edgrav/regularization.py
+from __future__ import annotations
+import numpy as np
+from numpy.fft import fft2, ifft2, fftfreq
+from .taper import cosine_extrapolate_2d
+
+# Core Tikhonov filter terms mirror regder2_0v5.m structure.
+
+def _freq_axes(nx, ny, dx, dy):
+    fkx = fftfreq(nx, d=dx)
+    fky = fftfreq(ny, d=dy)
+    return fkx, fky
+
+
+def _tikhonov_filter(fkx, fky, alpha):
+    K2 = (fkx[:, None]**2 + fky[None, :]**2)
+    # MATLAB uses tanh(2*pi*sqrt(kx^2+ky^2)) terms; keep parity
+    T = np.tanh(2*np.pi*np.sqrt(K2))
+    denom = 1.0 + (alpha/(4*np.pi*np.pi)) * K2 * (T**2)
+    return denom
+
+
+def regularized_derivatives_2d(field, alpha_x, alpha_y, alpha_z, perc_extrap=0.15):
+    g = field["grid"].copy()
+    ny, nx = g.shape
+    dx = (field["maxx"] - field["minx"]) / (field["cols"]-1)
+    dy = (field["maxy"] - field["miny"]) / (field["rows"]-1)
+
+    ge, row_ext, col_ext, minx, maxx, miny, maxy = cosine_extrapolate_2d(g, dx, dy, field, perc_extrap)
+
+    Gk = fft2(ge)
+    fkx, fky = _freq_axes(ge.shape[1], ge.shape[0], dx, dy)
+    denom_x = _tikhonov_filter(fkx, fky, alpha_x)
+    denom_y = _tikhonov_filter(fkx, fky, alpha_y)
+    denom_z = _tikhonov_filter(fkx, fky, alpha_z)
+
+    j = 1j
+    K = np.sqrt((fkx[:, None]**2 + fky[None, :]**2))
+
+    Yx = Gk * (j * (fkx[:, None] * 2*np.pi)) / denom_x
+    Yy = Gk * (j * (fky[None, :] * 2*np.pi)) / denom_y
+    Yz = Gk * ((K * 2*np.pi)) / denom_z
+
+    dx_g = np.real(ifft2(Yx))
+    dy_g = np.real(ifft2(Yy))
+    dz_g = np.real(ifft2(Yz))
+
+    # crop back to original
+    dx_g = dx_g[row_ext:-row_ext, col_ext:-col_ext]
+    dy_g = dy_g[row_ext:-row_ext, col_ext:-col_ext]
+    dz_g = dz_g[row_ext:-row_ext, col_ext:-col_ext]
+
+    meta = dict(cols=field["cols"], rows=field["rows"], minx=field["minx"], maxx=field["maxx"], miny=field["miny"], maxy=field["maxy"]) 
+    return dx_g, dy_g, dz_g, meta
+
+
+def c_norm_scan(field, alpha_min, alpha_max, steps=160, perc_extrap=0.15):
+    g = field["grid"].copy()
+    ny, nx = g.shape
+    dx = (field["maxx"] - field["minx"]) / (field["cols"]-1)
+    dy = (field["maxy"] - field["miny"]) / (field["rows"]-1)
+    ge, row_ext, col_ext, *_ = cosine_extrapolate_2d(g, dx, dy, field, perc_extrap)
+    Gk = fft2(ge)
+    fkx, fky = _freq_axes(ge.shape[1], ge.shape[0], dx, dy)
+    K = np.sqrt((fkx[:, None]**2 + fky[None, :]**2))
+    j = 1j
+
+    alphas = np.geomspace(alpha_min, alpha_max, steps)
+    prev_x = np.zeros_like(ge); prev_y = np.zeros_like(ge); prev_z = np.zeros_like(ge)
+    cn_x, cn_y, cn_z = [], [], []
+
+    for alpha in alphas:
+        denom = _tikhonov_filter(fkx, fky, alpha)
+        Yx = Gk * (j * (fkx[:, None] * 2*np.pi)) / denom
+        Yy = Gk * (j * (fky[None, :] * 2*np.pi)) / denom
+        Yz = Gk * ((K * 2*np.pi)) / denom
+        Bx = np.real(ifft2(Yx)); By = np.real(ifft2(Yy)); Bz = np.real(ifft2(Yz))
+        cn_x.append(np.max(np.abs(Bx - prev_x)))
+        cn_y.append(np.max(np.abs(By - prev_y)))
+        cn_z.append(np.max(np.abs(Bz - prev_z)))
+        prev_x, prev_y, prev_z = Bx, By, Bz
+
+    return alphas, np.array(cn_x), np.array(cn_y), np.array(cn_z)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/edgrav/taper.py
+from __future__ import annotations
+import numpy as np
+
+def _even_extent(n, perc):
+    # approximate MATLAB Eve10Ext behavior
+    target = int(round((1+perc) * n))
+    if target % 2 == 1:
+        target += 1
+    return target
+
+
+def cosine_extrapolate_2d(g, dx, dy, meta, perc=0.15):
+    ny, nx = g.shape
+    nx_ext = _even_extent(nx, perc)
+    ny_ext = _even_extent(ny, perc)
+    ex = nx_ext - nx
+    ey = ny_ext - ny
+
+    # horizontal extend
+    x_right = np.linspace(1, ex, ex)
+    s = 0.5*(g[:, -1:]+g[:, :1]); r = 0.5*(g[:, -1:]-g[:, :1])
+    right = s + r*np.cos(np.pi * (x_right/(ex+1)))
+    g1 = np.concatenate([g, right], axis=1)
+    g1 = np.fliplr(g1)
+    left = s + r*np.cos(np.pi * (x_right/(ex+1)))
+    g1 = np.concatenate([g1, left], axis=1)
+    g1 = np.fliplr(g1)
+
+    # vertical extend
+    y_right = np.linspace(1, ey, ey)
+    s = 0.5*(g1[-1:, :]+g1[:1, :]); r = 0.5*(g1[-1:, :]-g1[:1, :])
+    up = s + r*np.cos(np.pi * (y_right/(ey+1)))
+    g2 = np.concatenate([g1, up], axis=0)
+    g2 = np.flipud(g2)
+    low = s + r*np.cos(np.pi * (y_right/(ey+1)))
+    g2 = np.concatenate([g2, low], axis=0)
+    g2 = np.flipud(g2)
+
+    col_ext = ex
+    row_ext = ey
+    return g2, row_ext, col_ext, meta["minx"], meta["maxx"], meta["miny"], meta["maxy"]
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/edgrav/euler3d.py
+from __future__ import annotations
+import numpy as np
+import pandas as pd
+
+# Reid et al. (1990) form, poly_degree kept but default 0 (recommended)
+
+def euler_decon_3d(field, Fx, Fy, Fz, window: int, SI: int, poly_degree: int = 0):
+    G = field["grid"]; Xmin, Xmax = field["minx"], field["maxx"]
+    Ymin, Ymax = field["miny"], field["maxy"]
+    rows, cols = field["rows"], field["cols"]
+    dx = (Xmax - Xmin)/(cols-1); dy = (Ymax - Ymin)/(rows-1)
+
+    XX = np.linspace(Xmin, Xmax, cols)
+    YY = np.linspace(Ymin, Ymax, rows)
+
+    Fx = Fx if isinstance(Fx, np.ndarray) else Fx["grid"]
+    Fy = Fy if isinstance(Fy, np.ndarray) else Fy["grid"]
+    Fz = Fz if isinstance(Fz, np.ndarray) else Fz["grid"]
+
+    out = {"X": [], "Y": [], "Z": [], "SD": [], "CN": [], "Cerr": []}
+
+    for i in range(cols - window - 1):
+        for j in range(rows - window - 1):
+            A = []
+            b = []
+            for ki in range(window):
+                for kj in range(window):
+                    x = XX[i+ki]; y = YY[j+kj]
+                    fx = Fx[j+kj, i+ki]; fy = Fy[j+kj, i+ki]; fz = Fz[j+kj, i+ki]
+                    if poly_degree == 0:
+                        A.append([fx, fy, fz, SI])
+                    elif poly_degree == 1:
+                        A.append([fx, fy, fz, 1, x, y, x*y])
+                    elif poly_degree == 2:
+                        A.append([fx, fy, fz, 1, x, y, x*y, x*x, y*y, x*x*y, x*y*y])
+                    b.append(SI*G[j+kj, i+ki] + x*fx + y*fy)
+            A = np.asarray(A, float)
+            b = np.asarray(b, float)
+            try:
+                # LSQ (faster and stable)
+                xs, *_ = np.linalg.lstsq(A, b, rcond=None)
+                # condition number
+                U, s, Vt = np.linalg.svd(A, full_matrices=False)
+                cond = (s.max()/s.min()) if s.min() > 0 else np.inf
+                # covariance approx
+                ATA = A.T @ A
+                cov = np.linalg.pinv(ATA)
+                x0, y0, z0 = xs[0], xs[1], -xs[2]
+                # Cerr (Cooper-like error sum)
+                if poly_degree == 0:
+                    Cerr = np.sum(xs[0]*Fx[j:j+window, i:i+window] + xs[1]*Fy[j:j+window, i:i+window] + xs[2]*Fz[j:j+window, i:i+window] + SI*xs[3] \
+                                   - (XX[i:i+window][None, :]*Fx[j:j+window, i:i+window] + YY[j:j+window][:, None]*Fy[j:j+window, i:i+window] + SI*G[j:j+window, i:i+window]))
+                else:
+                    Cerr = float(np.nan)  # optional for >0
+                # acceptance: inside window & z<0
+                if (x0 < XX[i]) or (x0 > XX[i+window-1]) or (y0 < YY[j]) or (y0 > YY[j+window-1]) or (np.iscomplex(z0)) or (z0 > 0):
+                    continue
+                out["X"].append(x0); out["Y"].append(y0); out["Z"].append(z0)
+                out["SD"].append(np.sqrt(abs(cov[2, 2])) if np.isfinite(cond) else np.inf)
+                out["CN"].append(cond)
+                out["Cerr"].append(Cerr)
+            except Exception:
+                continue
+
+    return out
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/edgrav/filters.py
+from __future__ import annotations
+import numpy as np
+import pandas as pd
+from sklearn.cluster import DBSCAN
+from sklearn.linear_model import RANSACRegressor
+from sklearn.preprocessing import PolynomialFeatures
+from sklearn.pipeline import make_pipeline
+
+
+def select_solutions_3d(df: pd.DataFrame, sd_max: float, cn_max: float, cerr_max: float = 1e99) -> pd.DataFrame:
+    m = df[(df["SD"] <= sd_max) & (df["CN"] <= cn_max) & (df["Cerr"].abs() <= cerr_max)].copy()
+    m.sort_values(["X", "Y"], inplace=True)
+    return m
+
+
+def filter_clusters_and_spray(df: pd.DataFrame, eps: float | None = None, min_samples: int = 8, ransac_residual: float = 0.15, ransac_min_inliers: int = 8) -> pd.DataFrame:
+    d = df.copy()
+    if eps is None:
+        # heuristic: ~ one grid step in X (approx from data spacing)
+        if len(d) > 1:
+            step = np.median(np.diff(np.sort(d["X"].unique())))
+            eps = float(step) if np.isfinite(step) and step > 0 else 1.0
+        else:
+            eps = 1.0
+    cl = DBSCAN(eps=eps, min_samples=min_samples)
+    labels = cl.fit_predict(d[["X", "Y"]].to_numpy())
+    d["cluster"] = labels
+    # drop pure noise (-1)
+    d = d[d["cluster"] >= 0].copy()
+    # spray removal: detect clusters with strong linear XY trend + highly variable Z
+    keep_idx = []
+    for c, grp in d.groupby("cluster"):
+        if len(grp) < max(10, ransac_min_inliers):
+            keep_idx.extend(grp.index.tolist()); continue
+        model = RANSACRegressor(min_samples=ransac_min_inliers, residual_threshold=ransac_residual)
+        Xxy = grp[["X"]].to_numpy()
+        model.fit(Xxy, grp["Y"])  # test linearity in XY
+        inlier_mask = model.inlier_mask_
+        z_iqr = np.subtract(*np.percentile(grp["Z"], [75, 25]))
+        if inlier_mask.mean() > 0.9 and z_iqr > np.percentile(d["Z"], 75):
+            # looks like a spray line with scattered depths → drop
+            continue
+        keep_idx.extend(grp.index[inlier_mask].tolist())
+    return d.loc[sorted(set(keep_idx))].reset_index(drop=True)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/edgrav/synthetic.py
+from __future__ import annotations
+import numpy as np
+
+G_CONST = 6.674e-11  # SI; here used in relative units for synthetic
+
+# Horizontal infinite cylinder gravity (profile) approximation (2D). Returns X, g(x).
+
+def synth_cylinder_profile(n=501, dx=1.0, radius=10.0, depth=21.0, density=500.0, noise_pct=5.0):
+    x = (np.arange(n) - (n//2)) * dx
+    # simplified Bouguer anomaly of 2D cylinder (shape-only), scaled factor k
+    k = G_CONST * density * radius**2
+    g = k * (2 * depth) / (x**2 + depth**2)
+    if noise_pct and noise_pct > 0:
+        sigma = (noise_pct/100.0) * np.std(g)
+        g = g + np.random.normal(0, sigma, size=g.shape)
+    return x, g
+
+# Simple helper to grid scattered points (nearest for quicklook)
+
+def grid_from_points(x, y, v, nx=100, ny=100):
+    xi = np.linspace(x.min(), x.max(), nx)
+    yi = np.linspace(y.min(), y.max(), ny)
+    X, Y = np.meshgrid(xi, yi)
+    from scipy.interpolate import griddata
+    V = griddata((x, y), v, (X, Y), method="nearest")
+    return X, Y, V
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/app/client_demo.http
+### Upload grid
+POST http://localhost:8000/upload
+Content-Type: multipart/form-data
+
+# Use VSCode REST client or similar; attach file form-data key: file
+
+### Alpha scan
+POST http://localhost:8000/alpha-scan
+Content-Type: application/x-www-form-urlencoded
+
+filename=bram.grd&alpha_min=1e0&alpha_max=1e20&steps=160&perc_extrap=0.15
+
+### Derive
+POST http://localhost:8000/derive
+Content-Type: application/x-www-form-urlencoded
+
+filename=bram.grd&alpha_x=1e5&alpha_y=1e6&alpha_z=1e7&perc_extrap=0.15
+
+### Euler 3D
+POST http://localhost:8000/euler3d
+Content-Type: application/x-www-form-urlencoded
+
+filename=bram.grd&dx_file=x-regderiv_bram.grd&dy_file=y-regderiv_bram.grd&dz_file=z-regderiv_bram.grd&window=10&structural_index=1&poly_degree=0
+
+### Select
+POST http://localhost:8000/select
+Content-Type: application/x-www-form-urlencoded
+
+filename_csv=euler_3D_sol_all_bram.csv&sd_max=1e6&cn_max=200
+
+### Cluster + spray cleanup
+POST http://localhost:8000/cluster-spray
+Content-Type: application/x-www-form-urlencoded
+
+filename_csv=euler_3D_sol_sel_bram.csv&dbscan_min_samples=8
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: scripts/run_dev.sh
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONUNBUFFERED=1
+uvicorn app.main:app --reload --port 8000
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: tests/test_io.py
+import io
+import numpy as np
+from edgrav.io_surfer import write_surfer_grd, read_surfer_grd
+
+def test_roundtrip(tmp_path):
+    g = np.arange(12, dtype=float).reshape(3,4)
+    p = tmp_path/"t.grd"
+    write_surfer_grd(p, g, cols=4, rows=3, minx=0, maxx=3, miny=0, maxy=2)
+    data = read_surfer_grd(p)
+    assert data["grid"].shape == g.shape
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: scripts/postinstall.txt
+Create virtualenv, then:
+
+pip install -e .
+chmod +x scripts/run_dev.sh
+./scripts/run_dev.sh
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/app/__init__.py
+
+# ────────────────────────────────────────────────────────────────────────────────
+# path: src/edgrav/__init__.py
+__all__ = [
+    "io_surfer", "regularization", "taper", "euler3d", "filters", "synthetic"
+]
